@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   TrendingUp,
   Sliders,
@@ -59,6 +59,8 @@ const STATUTORY_RATES = {
   },
 };
 
+const LOT_PRESETS = [20, 35, 65, 75];
+
 // Format currency in Indian Numbering System (Lakhs / Crores)
 const formatINR = (amount, decimals = 2) => {
   const num = Number.isFinite(amount) ? amount : 0;
@@ -98,6 +100,7 @@ export default function App() {
 
   // Position Sizing Inputs
   const [direction, setDirection] = useState('LONG'); // 'LONG' | 'SHORT'
+  const [lotSize, setLotSize] = useState(75);
   const [capital, setCapital] = useState(500000);
   const [riskPercent, setRiskPercent] = useState(1);
   const [entryPrice, setEntryPrice] = useState(1000);
@@ -109,6 +112,8 @@ export default function App() {
   const [manualQty, setManualQty] = useState(250);
   const [manualBuyPrice, setManualBuyPrice] = useState(1000);
   const [manualSellPrice, setManualSellPrice] = useState(1050);
+
+  const isFno = segment === 'options' || segment === 'futures';
 
   useEffect(() => {
     const saved = localStorage.getItem('fincalc-theme');
@@ -123,13 +128,14 @@ export default function App() {
     });
   };
 
-  // Position Sizing Calculations
+  // Position Sizing Calculations (lot-aware for F&O)
   const posSizing = useMemo(() => {
     const cap = Number(capital) || 0;
     const riskPct = Number(riskPercent) || 0;
     const entry = Number(entryPrice) || 0;
     const sl = Number(slPrice) || 0;
     const target = Number(targetPrice) || 0;
+    const lot = Math.max(1, Math.floor(Number(lotSize) || 1));
 
     const warnings = [];
     if (entry > 0 && sl > 0) {
@@ -142,7 +148,17 @@ export default function App() {
 
     const maxRiskAmount = cap * (riskPct / 100);
     const riskPerShare = Math.abs(entry - sl);
-    const recommendedQty = riskPerShare > 0 ? Math.floor(maxRiskAmount / riskPerShare) : 0;
+    const rawQty = riskPerShare > 0 ? Math.floor(maxRiskAmount / riskPerShare) : 0;
+
+    const recommendedLots = isFno ? Math.floor(rawQty / lot) : 0;
+    const recommendedQty = isFno ? recommendedLots * lot : rawQty;
+
+    if (isFno && rawQty > 0 && recommendedLots === 0) {
+      warnings.push(
+        `Risk per lot (${formatINR(riskPerShare * lot, 0)}) exceeds your max risk (${formatINR(maxRiskAmount, 0)}).`
+      );
+    }
+
     const positionValue = recommendedQty * entry;
     const capitalUsedPct = cap > 0 ? (positionValue / cap) * 100 : 0;
 
@@ -164,6 +180,7 @@ export default function App() {
     return {
       maxRiskAmount,
       riskPerShare,
+      recommendedLots,
       recommendedQty,
       positionValue,
       capitalUsedPct,
@@ -171,10 +188,30 @@ export default function App() {
       potentialProfit,
       warnings,
     };
-  }, [capital, riskPercent, entryPrice, slPrice, targetPrice, direction]);
+  }, [capital, riskPercent, entryPrice, slPrice, targetPrice, direction, lotSize, isFno]);
+
+  const syncTradeLegsFromSizing = useCallback(() => {
+    const entry = Number(entryPrice) || 0;
+    const target = Number(targetPrice) || entry;
+    const nextBuy = direction === 'LONG' ? entry : target;
+    const nextSell = direction === 'LONG' ? target : entry;
+
+    setManualQty(posSizing.recommendedQty);
+    setManualBuyPrice(nextBuy);
+    setManualSellPrice(nextSell);
+  }, [direction, entryPrice, targetPrice, posSizing.recommendedQty]);
+
+  // Keep manual legs aligned while autoSync is active
+  useEffect(() => {
+    if (autoSync) {
+      syncTradeLegsFromSizing();
+    }
+  }, [autoSync, syncTradeLegsFromSizing]);
 
   // Keep brokerage inputs synced when autoSync is enabled
-  const activeQty = autoSync ? posSizing.recommendedQty : Math.max(0, Math.floor(Number(manualQty) || 0));
+  const activeQty = autoSync
+    ? posSizing.recommendedQty
+    : Math.max(0, Math.floor(Number(manualQty) || 0));
   const activeBuyPrice = autoSync
     ? direction === 'LONG'
       ? Number(entryPrice) || 0
@@ -188,23 +225,24 @@ export default function App() {
 
   const handleManualSyncClick = () => {
     setAutoSync(true);
-    setManualQty(posSizing.recommendedQty);
-    setManualBuyPrice(direction === 'LONG' ? entryPrice : targetPrice || entryPrice);
-    setManualSellPrice(direction === 'LONG' ? targetPrice || entryPrice : entryPrice);
+    syncTradeLegsFromSizing();
   };
 
   // Helper: single leg brokerage
-  const calcLegBrokerage = (legValue) => {
-    if (legValue <= 0) return 0;
-    if (brokerPreset === 'zerodha') {
-      if (segment === 'delivery') return 0;
-      if (segment === 'options') return 20;
-      return Math.min(legValue * 0.0003, 20);
-    }
-    if (brokerPreset === 'flat20') return 20;
-    const val = Number(customBrokerValue) || 0;
-    return customBrokerType === 'flat' ? val : legValue * (val / 100);
-  };
+  const calcLegBrokerage = useCallback(
+    (legValue) => {
+      if (legValue <= 0) return 0;
+      if (brokerPreset === 'zerodha') {
+        if (segment === 'delivery') return 0;
+        if (segment === 'options') return 20;
+        return Math.min(legValue * 0.0003, 20);
+      }
+      if (brokerPreset === 'flat20') return 20;
+      const val = Number(customBrokerValue) || 0;
+      return customBrokerType === 'flat' ? val : legValue * (val / 100);
+    },
+    [brokerPreset, segment, customBrokerType, customBrokerValue]
+  );
 
   // Brokerage & Statutory Charges Calculations
   const brokerage = useMemo(() => {
@@ -234,7 +272,8 @@ export default function App() {
     // Net P&L at Stop-Loss (always using activeQty)
     const grossLossSL = activeQty * Math.abs((Number(entryPrice) || 0) - (Number(slPrice) || 0));
     const netLossSL = -(grossLossSL + totalCharges);
-    const netRR = grossLossSL + totalCharges > 0 && netPnL > 0 ? netPnL / (grossLossSL + totalCharges) : 0;
+    const netRR =
+      grossLossSL + totalCharges > 0 && netPnL > 0 ? netPnL / (grossLossSL + totalCharges) : 0;
 
     const profitPct =
       grossPnL > 0 ? (Math.max(0, netPnL) / (Math.max(0, netPnL) + totalCharges)) * 100 : 0;
@@ -268,12 +307,12 @@ export default function App() {
     activeSellPrice,
     segment,
     exchange,
-    brokerPreset,
-    customBrokerType,
-    customBrokerValue,
+    calcLegBrokerage,
     entryPrice,
     slPrice,
   ]);
+
+  const activeLots = isFno ? Math.floor(activeQty / Math.max(1, Number(lotSize) || 1)) : 0;
 
   return (
     <div className={darkMode ? 'dark' : ''}>
@@ -432,6 +471,42 @@ export default function App() {
                   </button>
                 </div>
 
+                {/* Lot Size Input (Options & Futures) */}
+                {isFno && (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center">
+                        Lot Size (Qty / Lot)
+                        <InfoTooltip text="Enter the exchange contract lot size for your index or stock contract, or pick a quick preset. Always verify current NSE/BSE contract specifications." />
+                      </label>
+                      <div className="flex gap-1">
+                        {LOT_PRESETS.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setLotSize(preset)}
+                            className={`px-2 py-0.5 text-[10px] font-semibold rounded-md border transition-colors ${
+                              Number(lotSize) === preset
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-emerald-500'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={lotSize}
+                      onChange={(e) => setLotSize(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm font-semibold rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 tabular-nums"
+                    />
+                  </div>
+                )}
+
                 {/* Account Capital */}
                 <div className="space-y-1.5">
                   <div className="flex justify-between items-center">
@@ -502,7 +577,7 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      Entry Price (₹)
+                      {segment === 'options' ? 'Entry Premium (₹)' : 'Entry Price (₹)'}
                     </label>
                     <input
                       type="number"
@@ -572,6 +647,12 @@ export default function App() {
                       </p>
                       <p className="text-3xl font-extrabold tracking-tight tabular-nums mt-0.5">
                         {posSizing.recommendedQty.toLocaleString('en-IN')}
+                        {isFno && (
+                          <span className="ml-2 text-sm font-semibold text-emerald-400">
+                            ({posSizing.recommendedLots}{' '}
+                            {posSizing.recommendedLots === 1 ? 'lot' : 'lots'})
+                          </span>
+                        )}
                       </p>
                       <p className="text-[11px] text-emerald-400 mt-1 flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -597,7 +678,7 @@ export default function App() {
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                        Risk Per Share
+                        Risk Per Unit
                       </p>
                       <p className="text-base font-bold tabular-nums mt-0.5">
                         {formatINR(posSizing.riskPerShare, 2)}
@@ -605,7 +686,7 @@ export default function App() {
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                        Position Value
+                        {segment === 'options' ? 'Premium Value' : 'Position Value'}
                       </p>
                       <p className="text-base font-bold tabular-nums mt-0.5">
                         {formatINR(posSizing.positionValue, 0)}
@@ -683,171 +764,151 @@ export default function App() {
                     Gross P&amp;L: {formatINR(brokerage.grossPnL, 2)}
                   </span>
                 </div>
-                <div className="w-full h-5 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 flex">
+                <div className="w-full h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
                   <div
-                    className="h-full bg-emerald-500 transition-all duration-300"
-                    style={{ width: `${brokerage.profitPct}%` }}
+                    className="bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${Math.max(0, Math.min(100, brokerage.profitPct))}%` }}
                   />
                   <div
-                    className="h-full bg-rose-500 transition-all duration-300"
-                    style={{ width: `${brokerage.chargePct}%` }}
+                    className="bg-rose-500 transition-all duration-300"
+                    style={{
+                      width: `${
+                        brokerage.grossPnL > 0
+                          ? Math.max(0, Math.min(100, brokerage.chargePct))
+                          : 0
+                      }%`,
+                    }}
                   />
                 </div>
-                <div className="flex flex-wrap items-center justify-between text-xs gap-3 pt-1">
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-emerald-500 inline-block" />
-                    <span className="text-slate-600 dark:text-slate-300">
-                      Net Profit (<span className="font-bold tabular-nums">{brokerage.profitPct.toFixed(1)}%</span>)
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-rose-500 inline-block" />
-                    <span className="text-slate-600 dark:text-slate-300">
-                      Total Taxes &amp; Charges (
-                      <span className="font-bold tabular-nums">{brokerage.chargePct.toFixed(1)}%</span>)
-                    </span>
-                  </div>
+                <div className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span>Net Profit Share: {brokerage.profitPct.toFixed(1)}%</span>
+                  <span>
+                    Charges Share: {brokerage.grossPnL > 0 ? brokerage.chargePct.toFixed(1) : '0.0'}%
+                  </span>
                 </div>
               </div>
 
-              {/* Detailed Statutory Charges Table */}
-              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-sm space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-                  <div>
-                    <h2 className="text-base font-bold">Brokerage &amp; Statutory Charges</h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {exchange} {brokerage.rates.label} • 2026 rates
-                    </p>
-                  </div>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+              {/* Manual / Synced Trade Inputs & Itemized Taxes */}
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-sm space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">Trade Legs &amp; Statutory Breakdown</h3>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={autoSync}
-                      onChange={(e) => setAutoSync(e.target.checked)}
-                      className="rounded text-emerald-600 focus:ring-emerald-500"
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAutoSync(checked);
+                        if (checked) {
+                          syncTradeLegsFromSizing();
+                        }
+                      }}
+                      className="rounded accent-emerald-600"
                     />
-                    Auto-sync
+                    Auto-sync with position sizing
                   </label>
                 </div>
 
-                {/* Editable Buy / Sell / Qty row */}
-                <div className="grid grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 text-xs">
-                  <div>
-                    <label className="block text-slate-500 dark:text-slate-400 font-medium mb-1">
-                      Quantity
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Quantity {isFno ? `(${activeLots} lots)` : ''}
                     </label>
                     <input
                       type="number"
                       min="0"
+                      step={isFno ? lotSize : 1}
+                      disabled={autoSync}
                       value={activeQty}
-                      onChange={(e) => {
-                        setAutoSync(false);
-                        setManualQty(e.target.value);
-                      }}
-                      className="w-full px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold tabular-nums"
+                      onChange={(e) => setManualQty(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-semibold rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-70 tabular-nums"
                     />
                   </div>
-                  <div>
-                    <label className="block text-slate-500 dark:text-slate-400 font-medium mb-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                       Buy Price (₹)
                     </label>
                     <input
                       type="number"
                       min="0"
                       step="0.05"
+                      disabled={autoSync}
                       value={activeBuyPrice}
-                      onChange={(e) => {
-                        setAutoSync(false);
-                        setManualBuyPrice(e.target.value);
-                      }}
-                      className="w-full px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold tabular-nums"
+                      onChange={(e) => setManualBuyPrice(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-semibold rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-70 tabular-nums"
                     />
                   </div>
-                  <div>
-                    <label className="block text-slate-500 dark:text-slate-400 font-medium mb-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                       Sell Price (₹)
                     </label>
                     <input
                       type="number"
                       min="0"
                       step="0.05"
+                      disabled={autoSync}
                       value={activeSellPrice}
-                      onChange={(e) => {
-                        setAutoSync(false);
-                        setManualSellPrice(e.target.value);
-                      }}
-                      className="w-full px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold tabular-nums"
+                      onChange={(e) => setManualSellPrice(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-semibold rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-70 tabular-nums"
                     />
                   </div>
                 </div>
 
-                {/* Itemized Breakdown */}
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  <ChargeRow
-                    label="Brokerage (Buy + Sell)"
-                    tip="Fee charged by your stockbroker for executing buy and sell orders."
-                    value={formatINR(brokerage.totalBrokerage)}
-                  />
-                  <ChargeRow
-                    label="STT / CTT"
-                    tip={`Securities Transaction Tax: ${brokerage.rates.sttDesc}.`}
-                    value={formatINR(brokerage.stt)}
-                  />
-                  <ChargeRow
-                    label="Exchange Txn Charges"
-                    tip={`${exchange} Exchange Transaction Charge: ${(brokerage.etcRate * 100).toFixed(5)}% on total turnover.`}
-                    value={formatINR(brokerage.etc)}
-                  />
-                  <ChargeRow
-                    label="SEBI Turnover Charges"
-                    tip="Regulatory fee of ₹10 per crore (0.0001%) on total turnover."
-                    value={formatINR(brokerage.sebi)}
-                  />
-                  <ChargeRow
-                    label="Stamp Duty"
-                    tip={`State government tax on Buy side only: ${brokerage.rates.stampDesc}.`}
-                    value={formatINR(brokerage.stamp)}
-                  />
-                  <ChargeRow
-                    label="GST (18%)"
-                    tip="Goods & Services Tax at 18% applied on (Brokerage + Exchange Txn Charges + SEBI Charges)."
-                    value={formatINR(brokerage.gst)}
-                  />
-                  {segment === 'delivery' && (
-                    <ChargeRow
-                      label="DP Charges (incl. GST)"
-                      tip="Depository Participant charge levied per scrip when selling Equity Delivery shares."
-                      value={formatINR(brokerage.dp)}
-                    />
-                  )}
-                  <div className="pt-4 pb-1 flex items-center justify-between">
-                    <span className="text-base font-bold">Total Taxes &amp; Charges</span>
-                    <span className="text-lg font-extrabold text-rose-600 dark:text-rose-400 tabular-nums">
-                      {formatINR(brokerage.totalCharges)}
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs sm:text-sm">
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Turnover</span>
+                    <span className="font-semibold tabular-nums">
+                      {formatINR(brokerage.turnover, 2)}
                     </span>
                   </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Brokerage</span>
+                    <span className="font-semibold tabular-nums">
+                      {formatINR(brokerage.totalBrokerage, 2)}
+                    </span>
+                  </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      STT ({brokerage.rates.sttDesc})
+                    </span>
+                    <span className="font-semibold tabular-nums">{formatINR(brokerage.stt, 2)}</span>
+                  </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Exchange Transaction Charges ({exchange})
+                    </span>
+                    <span className="font-semibold tabular-nums">{formatINR(brokerage.etc, 2)}</span>
+                  </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">SEBI Turnover Fees</span>
+                    <span className="font-semibold tabular-nums">{formatINR(brokerage.sebi, 2)}</span>
+                  </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Stamp Duty ({brokerage.rates.stampDesc})
+                    </span>
+                    <span className="font-semibold tabular-nums">
+                      {formatINR(brokerage.stamp, 2)}
+                    </span>
+                  </div>
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">GST (18%)</span>
+                    <span className="font-semibold tabular-nums">{formatINR(brokerage.gst, 2)}</span>
+                  </div>
+                  {segment === 'delivery' && (
+                    <div className="py-2.5 flex justify-between">
+                      <span className="text-slate-500 dark:text-slate-400">DP Charges</span>
+                      <span className="font-semibold tabular-nums">
+                        {formatINR(brokerage.dp, 2)}
+                      </span>
+                    </div>
+                  )}
                 </div>
-
-                <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-2">
-                  * Disclaimer: All calculations are estimates for educational purposes only based on 2026 NSE/BSE rates. Please verify exact charges with your broker&apos;s contract note.
-                </p>
               </div>
             </div>
           </div>
         </main>
       </div>
-    </div>
-  );
-}
-
-function ChargeRow({ label, tip, value }) {
-  return (
-    <div className="py-3 flex items-center justify-between">
-      <div className="flex items-center">
-        <span className="font-medium text-slate-700 dark:text-slate-300">{label}</span>
-        <InfoTooltip text={tip} />
-      </div>
-      <span className="font-semibold tabular-nums">{value}</span>
     </div>
   );
 }
